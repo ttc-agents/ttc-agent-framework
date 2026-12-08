@@ -113,3 +113,43 @@ def test_worklogs_force_preserves_other_docs(tmp_path):
     reg, wl = _registry(tmp_path)
     kbv.vectorize_worklogs(reg, coll, StubModel(), {}, force=True)
     assert coll.get(ids=["other::chunk_0"])["ids"] == ["other::chunk_0"]
+
+
+def _locked_open(monkeypatch, bad_path, fail_times):
+    """Make open() on bad_path raise EDEADLK fail_times times (None = always)."""
+    import builtins, errno
+    real_open = builtins.open
+    state = {"n": 0}
+
+    def fake_open(file, *a, **k):
+        if str(file) == str(bad_path) and (fail_times is None or state["n"] < fail_times):
+            state["n"] += 1
+            raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+        return real_open(file, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", fake_open)
+    monkeypatch.setattr(kbv, "RETRY_DELAYS", (0, 0, 0, 0))
+    return state
+
+
+def test_locked_worklog_is_skipped_with_warn_not_abort(tmp_path, monkeypatch, capsys):
+    coll = _collection(tmp_path)
+    reg, wl = _registry(tmp_path)
+    _locked_open(monkeypatch, wl, None)
+    v, s, c = kbv.vectorize_worklogs(reg, coll, StubModel(), {}, force=False)
+    assert v == 0 and s == 1 and c == 0
+    assert "WARN locked" in capsys.readouterr().out
+
+
+def test_transient_lock_is_retried_and_indexed(tmp_path, monkeypatch):
+    coll = _collection(tmp_path)
+    reg, wl = _registry(tmp_path)
+    state = _locked_open(monkeypatch, wl, 2)
+    v, s, c = kbv.vectorize_worklogs(reg, coll, StubModel(), {}, force=False)
+    assert state["n"] == 2 and v == 1 and c >= 1
+
+
+def test_real_oserror_still_raises(tmp_path):
+    import pytest
+    with pytest.raises(FileNotFoundError):
+        kbv.read_bytes_retry(tmp_path / "missing.txt")

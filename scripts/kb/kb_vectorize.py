@@ -15,6 +15,8 @@ Usage:
 import os
 import sys
 import json
+import time
+import errno
 import hashlib
 import argparse
 from pathlib import Path
@@ -32,6 +34,33 @@ VECTOR_INDEX_FILE = KB_ROOT / "_vector_index.json"
 
 CHUNK_SIZE = 500       # words per chunk
 CHUNK_OVERLAP = 50     # overlap words between chunks
+
+# Directory names to skip anywhere in the tree, mirroring convert_to_knowledge_base.py.
+# WHY: the converter pruned these, the vectorizer did not — so archived and vendor-backup
+# trees under a customer's AI-INFO/converted folder were embedded anyway. On 2026-09-08 that
+# was 19,297 of 33,886 chunks (57%), 18k of them one customer's Archive + "Qualisoft_BWBM
+# Backup". Superseded documents competing with live ones at top_k=5 is a retrieval-quality
+# problem, not just a size one.
+# Matching is by directory NAME, not full path, and is deliberately fuzzy: real folders in the
+# tree include "Archiv", "Archive RFQ 2024", "Archive_Sent to SAP", "Archivierung d.3",
+# "Qualisoft_BWBM Backup" and "Qualysoft backup" — an exact-name set misses most of them.
+EXCLUDE_DIR_NAMES = {".venv", "_vectordb", "_vectordb-hermes", "__pycache__", ".git",
+                     "Sent", "diagrams", "Archive Estimates"}
+
+# NOTE: "AI-INFO - DO NOT DELETE" is NOT excluded here. The converter skips it because the
+# general pass must not walk into customer territory; the vectorizer reaches that same tree
+# on purpose via --customer. Excluding it here would silently drop the entire customer tier.
+
+
+def is_excluded_dir(name: str) -> bool:
+    """True if a directory with this name should never be indexed."""
+    n = name.lower()
+    return name in EXCLUDE_DIR_NAMES or n.startswith("archiv") or "backup" in n
+
+
+def is_excluded_path(path) -> bool:
+    """True if any parent directory of `path` is excluded (the filename itself is not tested)."""
+    return any(is_excluded_dir(part) for part in Path(path).parent.parts)
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 COLLECTION_NAME = "knowledge_base"
 
@@ -49,12 +78,34 @@ def save_vector_index(index: dict):
         json.dump(index, f, indent=2, ensure_ascii=False)
 
 
+# OneDrive Files On-Demand: at night a file can be locked by the sync client or still a
+# cloud-only placeholder, and a read then fails with EDEADLK ("Resource deadlock avoided"),
+# EAGAIN or EBUSY (seen 2026-11-08 .. 2026-12-08). A plain read is what triggers the download,
+# so retry with backoff, then skip the file with a WARN instead of aborting the whole run.
+LOCK_ERRNOS = {errno.EDEADLK, errno.EAGAIN, errno.EBUSY, errno.ETIMEDOUT}
+RETRY_DELAYS = (2, 5, 15, 30)   # seconds between attempts (5 attempts, ~52 s worst case)
+
+
+class LockedFile(Exception):
+    """File stayed locked / cloud-only after all retries; the caller skips it."""
+
+
+def read_bytes_retry(path: Path) -> bytes:
+    delays = list(RETRY_DELAYS)
+    while True:
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except OSError as e:
+            if e.errno not in LOCK_ERRNOS:
+                raise
+            if not delays:
+                raise LockedFile(f"{path}: {e}") from e
+            time.sleep(delays.pop(0))
+
+
 def file_checksum(path: Path) -> str:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    return hashlib.md5(read_bytes_retry(path)).hexdigest()
 
 
 def chunk_text(text: str, chunk_size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -154,11 +205,17 @@ def vectorize_worklogs(registry: dict, collection, model, vector_index: dict, fo
     vectorized = skipped = total_chunks = 0
     for slug, entry, wl_path in targets:
         src_key = str(wl_path)
-        checksum = file_checksum(wl_path)
+        try:
+            data = read_bytes_retry(wl_path)
+        except LockedFile as e:
+            print(f"  WARN locked/cloud-only, skipped: {e}")
+            skipped += 1
+            continue
+        checksum = hashlib.md5(data).hexdigest()
         if not force and vector_index.get(src_key, {}).get("checksum") == checksum:
             skipped += 1
             continue
-        text = wl_path.read_text(encoding="utf-8", errors="replace")
+        text = data.decode("utf-8", errors="replace")
         chunks = chunk_text(text)
         if not chunks:
             vector_index[src_key] = {"checksum": checksum, "chunks": 0,
@@ -269,6 +326,7 @@ def main():
         if p.is_file()
         and "_vectordb" not in str(p)
         and p.name not in skip_names
+        and not is_excluded_path(p)
     ]
 
     print(f"Found {len(all_files)} text files in {source}")
@@ -277,11 +335,18 @@ def main():
     vectorized = 0
     skipped = 0
     errors = []
+    locked = []
     total_chunks = 0
 
     for i, txt_path in enumerate(all_files, start=1):
         src_key = str(txt_path)
-        checksum = file_checksum(txt_path)
+        try:
+            data = read_bytes_retry(txt_path)
+        except LockedFile as e:
+            locked.append(txt_path)
+            print(f"[{i}/{len(all_files)}] WARN       locked/cloud-only, skipped: {e}")
+            continue
+        checksum = hashlib.md5(data).hexdigest()
 
         # Delta check
         if not args.force and src_key in vector_index:
@@ -290,7 +355,7 @@ def main():
                 continue
 
         try:
-            text = txt_path.read_text(encoding="utf-8", errors="replace")
+            text = data.decode("utf-8", errors="replace")
             if not text.strip():
                 skipped += 1
                 continue
@@ -361,6 +426,8 @@ def main():
     print(f"  Vectorized : {vectorized} files ({total_chunks} chunks)")
     print(f"  Skipped    : {skipped} (unchanged or empty)")
     print(f"  Errors     : {len(errors)}")
+    if locked:
+        print(f"  WARN locked: {len(locked)} file(s) skipped (locked/cloud-only), retried next run")
     print(f"  Collection : {collection.count()} total chunks in DB")
     print(f"  Index      : {VECTOR_INDEX_FILE}")
     if errors:
